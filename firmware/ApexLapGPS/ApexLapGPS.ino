@@ -7,7 +7,9 @@
 //  2. lo configura (25 Hz solo GPS, oppure 10 Hz GPS+Galileo) e gli fa mandare solo UBX-NAV-PVT;
 //  3. manda le posizioni all'app, fino a 4 per pacchetto Bluetooth (20 byte l'una, ognuna con l'ora GPS esatta);
 //  4. se il GPS tace per 3 secondi lo riconfigura da capo;
-//  5. manda le stesse posizioni anche sul cavo USB (per l'app Android): più veloce e sicuro del Bluetooth.
+//  5. manda le stesse posizioni anche sul cavo USB (per l'app Android): più veloce e sicuro del Bluetooth;
+//  6. crea una rete Wi-Fi "ApexLap-GPS" (password apexlap123): il telefono collegato lì riceve
+//     tutte le posizioni senza cavo (l'app Android si annuncia ogni secondo sulla porta UDP 4210).
 // LED blu della scheda: lampeggio lento = nessun telefono collegato; acceso fisso = collegato e GPS con fix;
 //                       lampeggio veloce = collegato ma GPS ancora senza fix.
 
@@ -20,6 +22,8 @@
 #define FT_HAS_2902 1
 #endif
 #include <Preferences.h>
+#include <WiFi.h>
+#include <WiFiUdp.h>
 #if defined(CONFIG_BLUEDROID_ENABLED)
 #include <esp_gap_ble_api.h>
 #endif
@@ -55,6 +59,17 @@ uint32_t sentPk = 0, sendErr = 0;   // statistiche per il monitor seriale
 uint16_t connLatency = 0;
 int usbCmdPrev = 0;                 // ultimo carattere ricevuto dal telefono sul cavo
 
+// ---------------------------------------------------------------- Wi-Fi
+static const char* WIFI_NAME = "ApexLap-GPS";
+static const char* WIFI_PASS = "apexlap123";
+static const uint16_t WIFI_PORT = 4210;
+WiFiUDP udp;
+IPAddress wifiPeer;                 // telefono che si è annunciato
+uint16_t wifiPeerPort = 0;
+uint32_t wifiHelloMs = 0;           // ultimo annuncio ricevuto
+uint32_t wifiSent = 0;
+bool wifiOn() { return wifiPeerPort && millis() - wifiHelloMs < 3000; }
+
 // ---------------------------------------------------------------- cavo USB
 // Pacchetto sul cavo: A5 5A, tipo (1 posizione da 20 byte, 2 stato da 7 byte), lunghezza, dati, somma.
 // La somma è (tipo + lunghezza + dati) modulo 256. Le righe di testo per il Monitor seriale restano:
@@ -68,6 +83,37 @@ void usbFrame(uint8_t type, const uint8_t* data, uint8_t len) {
   f[4 + len] = sum;
   // mai bloccare il programma: se il telefono non legge, il pacchetto si scarta
   if (Serial.availableForWrite() >= len + 5) Serial.write(f, len + 5);
+  // stesso pacchetto via Wi-Fi, se un telefono si è annunciato
+  if (wifiOn()) {
+    udp.beginPacket(wifiPeer, wifiPeerPort);
+    udp.write(f, len + 5);
+    if (udp.endPacket()) wifiSent++;
+  }
+}
+
+void setupWifi() {
+  WiFi.mode(WIFI_AP);
+  WiFi.softAP(WIFI_NAME, WIFI_PASS, 6, 0, 2);
+  // la SuperMini ha un'antenna piccola: a piena potenza molti esemplari perdono il collegamento
+  WiFi.setTxPower(WIFI_POWER_8_5dBm);
+  udp.begin(WIFI_PORT);
+  Serial.printf("[wifi] rete %s pronta, %s porta %u\n", WIFI_NAME, WiFi.softAPIP().toString().c_str(), WIFI_PORT);
+}
+
+// Il telefono manda ogni secondo "M0" o "M1": vale come annuncio e come scelta della modalità.
+void readWifi() {
+  int n;
+  while ((n = udp.parsePacket()) > 0) {
+    char b[16];
+    int r = udp.read((uint8_t*)b, sizeof(b));
+    if (r >= 2 && b[0] == 'M' && (b[1] == '0' || b[1] == '1')) {
+      if (!wifiOn()) Serial.printf("[wifi] telefono collegato: %s\n", udp.remoteIP().toString().c_str());
+      wifiPeer = udp.remoteIP();
+      wifiPeerPort = udp.remotePort();
+      wifiHelloMs = millis();
+      pendingMode = b[1] - '0';
+    }
+  }
 }
 
 // Comandi dal telefono sul cavo: "M0" = 10 Hz GPS+Galileo, "M1" = 25 Hz solo GPS.
@@ -356,12 +402,14 @@ void setup() {
   mode = prefs.getUChar("mode", MODE_25HZ_GPS);
   GPS.setRxBufferSize(2048);
   GPS.begin(GPS_BAUD, SERIAL_8N1, PIN_GPS_RX, PIN_GPS_TX);
+  setupWifi();
   setupBle();
   configureGps();
 }
 
 void loop() {
   readUsbCommands();
+  readWifi();
   while (GPS.available()) {
     if (ubx.feed(GPS.read())) handleUbx();
   }
@@ -401,6 +449,8 @@ void loop() {
     chInfo->setValue(info, sizeof(info));
     if (connected) chInfo->notify();
     usbFrame(2, info, sizeof(info));
+    Serial.printf("[wifi] %s, inviati %lu\n", wifiOn() ? "telefono collegato" : "nessun telefono", (unsigned long)wifiSent);
+    wifiSent = 0;
     Serial.printf("[stato] %u Hz, satelliti %u, fix %d, telefono %s, pacchetto %u byte, intervallo %u ms, latenza %u, inviati %lu, errori %lu\n",
                   hzMeasured, lastSats, lastFix, connected ? "collegato" : "no", (unsigned)peerMtu,
                   (unsigned)(connIntUnits * 5 / 4), (unsigned)connLatency, (unsigned long)sentPk, (unsigned long)sendErr);
@@ -410,7 +460,8 @@ void loop() {
 
   // LED (acceso = livello basso)
   bool on;
-  if (!connected) on = (now % 2000) < 100;          // lampeggio lento
+  bool linked = connected || wifiOn();
+  if (!linked) on = (now % 2000) < 100;          // lampeggio lento
   else if (lastFix) on = true;                      // tutto ok
   else on = (now % 300) < 150;                      // collegato, aspetto il fix
   digitalWrite(PIN_LED, on ? LOW : HIGH);

@@ -30,6 +30,9 @@ import android.hardware.usb.UsbInterface;
 import android.hardware.usb.UsbManager;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
+import android.net.ConnectivityManager;
+import android.net.Network;
+import android.net.NetworkCapabilities;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
@@ -46,6 +49,10 @@ import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
 
+import java.net.DatagramPacket;
+import java.net.DatagramSocket;
+import java.net.InetAddress;
+import java.net.SocketTimeoutException;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -94,6 +101,12 @@ public class MainActivity extends Activity {
     boolean usbActive = false;
     boolean usbAsking = false;
     String geoOrigin;
+    // Wi-Fi: il telefono è collegato alla rete "ApexLap-GPS" creata dalla scatola
+    static final int WIFI_PORT = 4210;
+    volatile boolean wifiRun = false;
+    volatile boolean wifiActive = false;
+    volatile int wifiPkts = 0;
+    Thread wifiThread;
 
     // ------------------------------------------------------------------ avvio
     @Override
@@ -184,6 +197,7 @@ public class MainActivity extends Activity {
     protected void onDestroy() {
         wanted = false;
         stopUsb(false);
+        stopWifi();
         try { unregisterReceiver(usbReceiver); } catch (Exception ignored) { }
         stopScan();
         if (gatt != null) { try { gatt.close(); } catch (Exception ignored) { } gatt = null; }
@@ -230,7 +244,7 @@ public class MainActivity extends Activity {
     class Bridge {
         @JavascriptInterface
         public void connect() {
-            main.post(() -> { wanted = true; if (!startUsb()) startBle(); });
+            main.post(() -> { wanted = true; startWifi(); if (!startUsb()) startBle(); });
         }
 
         @JavascriptInterface
@@ -238,6 +252,7 @@ public class MainActivity extends Activity {
             main.post(() -> {
                 wanted = false;
                 stopUsb(false);
+                stopWifi();
                 stopScan();
                 if (gatt != null) { try { gatt.disconnect(); gatt.close(); } catch (Exception ignored) { } gatt = null; }
                 ready = false;
@@ -246,7 +261,7 @@ public class MainActivity extends Activity {
 
         @JavascriptInterface
         public void setMode(int m) {
-            main.post(() -> { pendingMode = m; if (usbActive) usbWriteMode(); else writeMode(); });
+            main.post(() -> { pendingMode = m; if (usbActive) usbWriteMode(); else if (!wifiActive) writeMode(); });
         }
 
         @JavascriptInterface
@@ -257,6 +272,7 @@ public class MainActivity extends Activity {
         @JavascriptInterface
         public String diag() {
             if (usbActive) return "via cavo USB";
+            if (wifiActive) return "via Wi-Fi";
             return "Bluetooth, pacchetto " + mtu + " byte (" + mtuNote + ")";
         }
     }
@@ -282,7 +298,7 @@ public class MainActivity extends Activity {
 
     // ------------------------------------------------------------------ Bluetooth
     void startBle() {
-        if (!wanted || usbActive || gatt != null || scanning) return;
+        if (!wanted || usbActive || wifiActive || gatt != null || scanning) return;
         if (adapter == null) { state("btoff"); return; }
         if (!blePermsOk()) { state("noperm"); askPermissions(); return; }
         if (!adapter.isEnabled()) {
@@ -368,7 +384,7 @@ public class MainActivity extends Activity {
                     ready = false;
                     try { g.close(); } catch (Exception ignored) { }
                     if (g == gatt) gatt = null;
-                    if (usbActive) return;   // va il cavo: il Bluetooth non serve
+                    if (usbActive || wifiActive) return;   // va il cavo o il Wi-Fi: il Bluetooth non serve
                     if (!wasReady) failures++;
                     state("lost");
                     if (wanted) main.postDelayed(MainActivity.this::startBle, 1500);
@@ -412,7 +428,7 @@ public class MainActivity extends Activity {
         @Override
         public void onCharacteristicChanged(BluetoothGatt g, BluetoothGattCharacteristic c) {
             byte[] v = c.getValue();
-            if (v == null || usbActive) return;
+            if (v == null || usbActive || wifiActive) return;
             if (POS.equals(c.getUuid())) js("window.apexBle&&apexBle.pos('" + hex(v) + "')");
             else if (INFO.equals(c.getUuid())) js("window.apexBle&&apexBle.info('" + hex(v) + "')");
         }
@@ -431,7 +447,7 @@ public class MainActivity extends Activity {
             return;
         }
         ready = true;
-        if (usbActive) { g.disconnect(); return; }
+        if (usbActive || wifiActive) { g.disconnect(); return; }
         state("on");
         writeMode();
     }
@@ -551,7 +567,7 @@ public class MainActivity extends Activity {
         try { usbConn.releaseInterface(usbIf); } catch (Exception ignored) { }
         try { usbConn.close(); } catch (Exception ignored) { }
         usbConn = null;
-        if (lost) {
+        if (lost && !wifiActive) {
             state("lost");
             if (wanted) main.postDelayed(this::startBle, 1000);
         }
@@ -563,5 +579,108 @@ public class MainActivity extends Activity {
         final UsbEndpoint out = usbOut;
         final byte[] cmd = new byte[]{'M', (byte) ('0' + pendingMode)};
         new Thread(() -> { try { c.bulkTransfer(out, cmd, cmd.length, 500); } catch (Exception ignored) { } }).start();
+    }
+
+    // ------------------------------------------------------------------ Wi-Fi
+    /** Rete Wi-Fi a cui è collegato il telefono (quella della scatola non ha internet: va cercata a mano). */
+    Network wifiNetwork() {
+        ConnectivityManager cm = (ConnectivityManager) getSystemService(CONNECTIVITY_SERVICE);
+        if (cm == null) return null;
+        for (Network n : cm.getAllNetworks()) {
+            NetworkCapabilities c = cm.getNetworkCapabilities(n);
+            if (c != null && c.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) return n;
+        }
+        return null;
+    }
+
+    /** Resta in ascolto finché l'app vuole il GPS esterno: se la scatola risponde sul Wi-Fi, si usa quella. */
+    void startWifi() {
+        if (wifiRun) return;
+        wifiRun = true;
+        wifiThread = new Thread(this::wifiLoop, "apexlap-wifi");
+        wifiThread.setPriority(Thread.MAX_PRIORITY);
+        wifiThread.start();
+    }
+
+    void stopWifi() {
+        wifiRun = false;
+        if (wifiActive) { wifiActive = false; }
+    }
+
+    void wifiLoop() {
+        final StringBuilder pos = new StringBuilder();
+        UsbFrameParser parser = new UsbFrameParser((type, data) -> {
+            if (type == 1) { pos.append(hex(data)); wifiPkts++; }
+            else if (type == 2 && !usbActive) js("window.apexBle&&apexBle.info('" + hex(data) + "')");
+        });
+        byte[] buf = new byte[512];
+        while (wifiRun) {
+            Network net = wifiNetwork();
+            if (net == null || usbActive) {
+                if (wifiActive) wifiLost();
+                sleep(1000);
+                continue;
+            }
+            DatagramSocket sock = null;
+            try {
+                sock = new DatagramSocket();
+                net.bindSocket(sock);          // i pacchetti passano dal Wi-Fi anche se Android preferisce i dati mobili
+                sock.setSoTimeout(250);
+                InetAddress box = InetAddress.getByName("192.168.4.1");
+                long lastHello = 0, lastData = System.currentTimeMillis();
+                while (wifiRun && !usbActive) {
+                    long now = System.currentTimeMillis();
+                    if (now - lastHello >= 1000) {
+                        int m = pendingMode < 0 ? 1 : pendingMode;
+                        byte[] hello = new byte[]{'M', (byte) ('0' + m)};
+                        try { sock.send(new DatagramPacket(hello, hello.length, box, WIFI_PORT)); } catch (Exception ignored) { }
+                        lastHello = now;
+                    }
+                    try {
+                        DatagramPacket p = new DatagramPacket(buf, buf.length);
+                        sock.receive(p);
+                        parser.feed(p.getData(), p.getLength());
+                        lastData = System.currentTimeMillis();
+                        if (!wifiActive) main.post(this::wifiFound);
+                        wifiActive = true;
+                        if (pos.length() > 0) {
+                            js("window.apexBle&&apexBle.pos('" + pos + "')");
+                            pos.setLength(0);
+                        }
+                    } catch (SocketTimeoutException t) {
+                        if (now - lastData > 3000) {
+                            if (wifiActive) wifiLost();
+                            if (now - lastData > 6000) break;   // forse la rete è cambiata: la cerco di nuovo
+                        }
+                    }
+                }
+            } catch (Exception e) {
+                sleep(1000);
+            } finally {
+                if (sock != null) sock.close();
+            }
+        }
+        if (wifiActive) wifiLost();
+    }
+
+    void wifiFound() {
+        if (usbActive) return;
+        stopScan();
+        if (gatt != null) { try { gatt.disconnect(); gatt.close(); } catch (Exception ignored) { } gatt = null; }
+        ready = false;
+        state("wifi");
+    }
+
+    void wifiLost() {
+        wifiActive = false;
+        main.post(() -> {
+            if (usbActive) return;
+            state("lost");
+            if (wanted) startBle();
+        });
+    }
+
+    static void sleep(long ms) {
+        try { Thread.sleep(ms); } catch (InterruptedException ignored) { }
     }
 }
