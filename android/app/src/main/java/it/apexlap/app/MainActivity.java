@@ -33,6 +33,8 @@ import android.content.pm.PackageManager;
 import android.net.ConnectivityManager;
 import android.net.Network;
 import android.net.NetworkCapabilities;
+import android.net.NetworkRequest;
+import android.webkit.WebResourceError;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
@@ -107,6 +109,8 @@ public class MainActivity extends Activity {
     volatile boolean wifiActive = false;
     volatile int wifiPkts = 0;
     Thread wifiThread;
+    boolean offlineRetry = false;
+    final long startMs = System.currentTimeMillis();
 
     // ------------------------------------------------------------------ avvio
     @Override
@@ -148,6 +152,15 @@ public class MainActivity extends Activity {
                 try { startActivity(new Intent(Intent.ACTION_VIEW, u)); } catch (Exception ignored) { }
                 return true;
             }
+
+            // senza internet (es. telefono collegato al Wi-Fi della scatola) l'app si apre dalla copia salvata
+            @Override
+            public void onReceivedError(WebView v, WebResourceRequest req, WebResourceError err) {
+                if (!req.isForMainFrame() || offlineRetry) return;
+                offlineRetry = true;
+                v.getSettings().setCacheMode(WebSettings.LOAD_CACHE_ELSE_NETWORK);
+                main.postDelayed(() -> v.loadUrl(APP_URL), 300);
+            }
         });
         web.setWebChromeClient(new WebChromeClient() {
             @Override
@@ -164,6 +177,7 @@ public class MainActivity extends Activity {
         web.addJavascriptInterface(new Bridge(), "ApexNative");
         setContentView(web);
         hideBars();
+        useMobileDataForInternet();
         web.loadUrl(APP_URL);
         askPermissions();
     }
@@ -579,6 +593,46 @@ public class MainActivity extends Activity {
         final UsbEndpoint out = usbOut;
         final byte[] cmd = new byte[]{'M', (byte) ('0' + pendingMode)};
         new Thread(() -> { try { c.bulkTransfer(out, cmd, cmd.length, 500); } catch (Exception ignored) { } }).start();
+    }
+
+    // ------------------------------------------------------------------ internet
+    /**
+     * Il Wi-Fi della scatola non ha internet, ma Android lo usa lo stesso per tutto se l'utente ha scelto
+     * "resta collegato". Così l'app (pagina e aggiornamenti) passa dai dati mobili, mentre il canale del GPS
+     * resta legato al Wi-Fi (bindSocket nel ciclo Wi-Fi).
+     */
+    void useMobileDataForInternet() {
+        final ConnectivityManager cm = (ConnectivityManager) getSystemService(CONNECTIVITY_SERVICE);
+        if (cm == null) return;
+        try {
+            NetworkRequest req = new NetworkRequest.Builder()
+                    .addTransportType(NetworkCapabilities.TRANSPORT_CELLULAR)
+                    .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                    .build();
+            cm.requestNetwork(req, new ConnectivityManager.NetworkCallback() {
+                @Override
+                public void onAvailable(Network n) {
+                    Network act = cm.getActiveNetwork();
+                    NetworkCapabilities c = act != null ? cm.getNetworkCapabilities(act) : null;
+                    boolean actOk = c != null && c.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED);
+                    if (!actOk) {
+                        cm.bindProcessToNetwork(n);
+                        main.post(() -> {
+                            if (offlineRetry && web != null && System.currentTimeMillis() - startMs < 20000) {
+                                offlineRetry = false;
+                                web.getSettings().setCacheMode(WebSettings.LOAD_DEFAULT);
+                                web.loadUrl(APP_URL);
+                            }
+                        });
+                    }
+                }
+
+                @Override
+                public void onLost(Network n) {
+                    if (n.equals(cm.getBoundNetworkForProcess())) cm.bindProcessToNetwork(null);
+                }
+            });
+        } catch (Exception ignored) { }
     }
 
     // ------------------------------------------------------------------ Wi-Fi
